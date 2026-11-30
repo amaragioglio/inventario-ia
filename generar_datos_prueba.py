@@ -6,6 +6,7 @@ Simula 3 meses de operación con productos, proveedores y movimientos
 import sqlite3
 from datetime import datetime, timedelta
 import random
+import os
 import sys
 import io
 
@@ -18,6 +19,18 @@ from database import Database
 Database(DATABASE)  # crea las tablas si la base es nueva
 conn = sqlite3.connect(DATABASE)
 cursor = conn.cursor()
+
+# Este script BORRA todo antes de generar datos ficticios. Si la base ya tiene
+# productos, pide confirmación para no vaciar por error un inventario real.
+print(f"Base de datos: {os.path.abspath(DATABASE)}")
+cursor.execute("SELECT COUNT(*) FROM productos")
+existentes = cursor.fetchone()[0]
+if existentes and "--forzar" not in sys.argv:
+    respuesta = input(f"La base tiene {existentes} productos y se BORRARÁN todos. "
+                      "Escribe BORRAR para continuar: ")
+    if respuesta.strip() != "BORRAR":
+        print("Cancelado. No se modificó nada.")
+        sys.exit(1)
 
 print("🗑️  Limpiando datos existentes...")
 # Limpiar datos existentes para empezar de cero

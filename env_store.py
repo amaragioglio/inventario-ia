@@ -24,7 +24,14 @@ def leer(ruta=RUTA_ENV):
 
 
 def guardar(cambios, ruta=RUTA_ENV):
-    """Actualiza (o agrega) las claves indicadas y las aplica al proceso actual."""
+    """Actualiza (o agrega) las claves indicadas y las aplica al proceso actual.
+
+    Rechaza saltos de línea: un valor pegado con un salto de línea podría
+    colar otra variable en el .env (por ejemplo API_HOST=0.0.0.0).
+    """
+    for clave, valor in cambios.items():
+        if any(c in f"{clave}{valor}" for c in "\r\n") or "=" in str(clave):
+            raise ValueError(f"Valor no válido para {clave}: no puede tener saltos de línea")
     if not ruta.exists() and RUTA_EJEMPLO.exists() and ruta == RUTA_ENV:
         ruta.write_text(RUTA_EJEMPLO.read_text(encoding="utf-8"), encoding="utf-8")
     lineas = ruta.read_text(encoding="utf-8").splitlines() if ruta.exists() else []

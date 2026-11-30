@@ -2083,7 +2083,7 @@ Salidas: {salidas}
         try:
             env_store.guardar({"AI_PROVIDER": codigo, "AI_API_KEY": key,
                                "AI_MODEL": modelo, "AI_BASE_URL": url})
-        except OSError as e:
+        except (OSError, ValueError) as e:
             self.label_estado_ia.config(text=f"No se pudo guardar el archivo .env: {e}",
                                         fg=Theme.COLOR_DANGER)
             return
