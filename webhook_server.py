@@ -7,6 +7,7 @@ autenticación. Inicia todo con:  python api_rest.py
 
 from flask import Blueprint, jsonify, request
 from models import Producto, Proveedor, PedidoAutomatico, Alerta
+from validacion import DatoInvalido, cantidad, cuerpo_json, numero, texto
 
 bp = Blueprint('webhooks', __name__)
 
@@ -54,6 +55,8 @@ def obtener_stock_bajo():
             'productos': resultado
         }), 200
 
+    except DatoInvalido as e:
+        return jsonify({'success': False, 'error': str(e)}), 400
     except Exception as e:
         return jsonify({
             'success': False,
@@ -93,6 +96,8 @@ def obtener_pedidos_pendientes():
             'pedidos': resultado
         }), 200
 
+    except DatoInvalido as e:
+        return jsonify({'success': False, 'error': str(e)}), 400
     except Exception as e:
         return jsonify({
             'success': False,
@@ -124,6 +129,8 @@ def obtener_alertas():
             'alertas': resultado
         }), 200
 
+    except DatoInvalido as e:
+        return jsonify({'success': False, 'error': str(e)}), 400
     except Exception as e:
         return jsonify({
             'success': False,
@@ -137,21 +144,16 @@ def obtener_alertas():
 def crear_pedido():
     """Crea un pedido automático desde n8n"""
     try:
-        data = request.get_json()
+        data = cuerpo_json(request)
 
-        producto_id = data.get('producto_id')
-        proveedor_id = data.get('proveedor_id')
-        cantidad = data.get('cantidad')
-        notas = data.get('notas', 'Pedido creado desde n8n')
-
-        if not all([producto_id, proveedor_id, cantidad]):
-            return jsonify({
-                'success': False,
-                'error': 'Faltan campos requeridos: producto_id, proveedor_id, cantidad'
-            }), 400
+        producto_id = numero(data, 'producto_id', entero=True, minimo=1)
+        proveedor_id = numero(data, 'proveedor_id', entero=True, minimo=1)
+        unidades = cantidad(data)
+        notas = texto(data, 'notas', requerido=False, max_len=500,
+                      defecto='Pedido creado desde n8n') or 'Pedido creado desde n8n'
 
         pedido_model = PedidoAutomatico()
-        pedido_id = pedido_model.crear(producto_id, proveedor_id, cantidad, notas)
+        pedido_id = pedido_model.crear(producto_id, proveedor_id, unidades, notas)
 
         return jsonify({
             'success': True,
@@ -159,6 +161,8 @@ def crear_pedido():
             'message': 'Pedido creado correctamente'
         }), 201
 
+    except DatoInvalido as e:
+        return jsonify({'success': False, 'error': str(e)}), 400
     except Exception as e:
         return jsonify({
             'success': False,
@@ -178,6 +182,8 @@ def procesar_pedido(pedido_id):
             'message': f'Pedido {pedido_id} marcado como procesado'
         }), 200
 
+    except DatoInvalido as e:
+        return jsonify({'success': False, 'error': str(e)}), 400
     except Exception as e:
         return jsonify({
             'success': False,
@@ -197,6 +203,8 @@ def recibir_pedido(pedido_id):
             'message': f'Pedido {pedido_id} recibido y stock actualizado'
         }), 200
 
+    except DatoInvalido as e:
+        return jsonify({'success': False, 'error': str(e)}), 400
     except Exception as e:
         return jsonify({
             'success': False,
@@ -208,9 +216,9 @@ def recibir_pedido(pedido_id):
 def notificar_dueno():
     """Endpoint para que n8n notifique al dueño"""
     try:
-        data = request.get_json()
-        tipo = data.get('tipo', 'info')
-        mensaje = data.get('mensaje', '')
+        data = cuerpo_json(request)
+        tipo = texto(data, 'tipo', requerido=False, max_len=30, defecto='info') or 'info'
+        mensaje = texto(data, 'mensaje', requerido=False, max_len=1000)
 
         # Aquí puedes agregar lógica para enviar email, WhatsApp, etc.
         print(f"[NOTIFICACIÓN AL DUEÑO] {tipo.upper()}: {mensaje}")
@@ -220,6 +228,8 @@ def notificar_dueno():
             'message': 'Notificación enviada'
         }), 200
 
+    except DatoInvalido as e:
+        return jsonify({'success': False, 'error': str(e)}), 400
     except Exception as e:
         return jsonify({
             'success': False,
@@ -236,14 +246,14 @@ def webhook_stock_bajo():
     N8n puede enviar una petición con IA para decidir qué hacer
     """
     try:
-        data = request.get_json()
+        data = cuerpo_json(request)
 
         # N8n enviará la decisión de la IA
         accion = data.get('accion')  # 'crear_pedido', 'notificar', 'ignorar'
-        producto_id = data.get('producto_id')
-        cantidad_sugerida = data.get('cantidad_sugerida')
 
         if accion == 'crear_pedido':
+            producto_id = numero(data, 'producto_id', entero=True, minimo=1)
+            cantidad_sugerida = cantidad(data, 'cantidad_sugerida')
             producto_model = Producto()
             producto = producto_model.obtener_por_id(producto_id)
 
@@ -269,6 +279,8 @@ def webhook_stock_bajo():
             'message': 'Acción procesada'
         }), 200
 
+    except DatoInvalido as e:
+        return jsonify({'success': False, 'error': str(e)}), 400
     except Exception as e:
         return jsonify({
             'success': False,

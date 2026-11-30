@@ -10,11 +10,16 @@ import os
 import secrets
 from pathlib import Path
 
+_RUTA_ENV = Path(__file__).with_name(".env")
 try:
     from dotenv import load_dotenv
-    load_dotenv(Path(__file__).with_name(".env"))
-except ImportError:  # python-dotenv es opcional
-    pass
+    load_dotenv(_RUTA_ENV)
+except ImportError:  # python-dotenv es opcional, pero sin él se ignora el .env
+    if _RUTA_ENV.exists():
+        import sys
+        print("AVISO: existe un archivo .env pero python-dotenv no está instalado, "
+              "así que se ignora y se usan los valores por defecto. "
+              "Instálalo con: pip install -r requirements.txt", file=sys.stderr)
 
 
 def _bool(nombre, defecto=False):

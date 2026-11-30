@@ -11,6 +11,8 @@ from functools import wraps
 
 import config
 from local_api_auth import register_api_auth, token_is_valid
+from validacion import (DatoInvalido, cantidad, cuerpo_json, numero,
+                        paginacion, texto)
 
 app = Flask(__name__)
 if config.CORS_ORIGINS:
@@ -35,6 +37,27 @@ def require_token(f):
         return f(*args, **kwargs)
 
     return decorated
+
+def get_db_connection():
+    """Obtiene conexión a la base de datos.
+
+    timeout=10: si otra petición está escribiendo, espera hasta 10 s en vez
+    de fallar de inmediato. WAL permite leer mientras alguien escribe.
+    """
+    conn = sqlite3.connect(DATABASE, timeout=10)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    return conn
+
+
+def manejar_error(e):
+    """Convierte una excepción en la respuesta HTTP adecuada."""
+    if isinstance(e, DatoInvalido):
+        return response_error(str(e), 400)
+    if isinstance(e, sqlite3.OperationalError) and "locked" in str(e).lower():
+        return response_error('Base de datos ocupada, intenta de nuevo', 503)
+    app.logger.exception(e)
+    return response_error('Error interno del servidor', 500)
 
 def response_success(data, message=None, status=200):
     """Respuesta exitosa estándar"""
@@ -88,9 +111,9 @@ def get_productos():
             query += " AND p.stock_actual <= p.stock_minimo"
 
         # Paginación
-        limit = int(request.args.get('limit', 100))
-        offset = int(request.args.get('offset', 0))
-        query += f" LIMIT {limit} OFFSET {offset}"
+        limit, offset = paginacion(request.args)
+        query += " LIMIT ? OFFSET ?"
+        params += [limit, offset]
 
         cursor.execute(query, params)
         productos = [dict(row) for row in cursor.fetchall()]
@@ -99,8 +122,7 @@ def get_productos():
         return response_success(productos)
 
     except Exception as e:
-        app.logger.exception(e)
-        return response_error('Error interno del servidor', 500)
+        return manejar_error(e)
 
 @app.route('/api/productos/<int:id>', methods=['GET'])
 def get_producto(id):
@@ -128,8 +150,7 @@ def get_producto(id):
             return response_error('Producto no encontrado', 404)
 
     except Exception as e:
-        app.logger.exception(e)
-        return response_error('Error interno del servidor', 500)
+        return manejar_error(e)
 
 @app.route('/api/productos', methods=['POST'])
 @require_token
@@ -152,19 +173,32 @@ def create_producto():
     }
     """
     try:
-        data = request.get_json()
+        data = cuerpo_json(request)
 
-        # Validaciones
-        required = ['codigo', 'nombre', 'precio_compra', 'precio_venta']
-        for field in required:
-            if field not in data:
-                return response_error(f'Campo requerido: {field}', 400)
+        # Validaciones: tipos y rangos antes de tocar la base
+        codigo = texto(data, 'codigo', max_len=50)
+        nombre = texto(data, 'nombre')
+        categoria = texto(data, 'categoria', requerido=False, defecto='General') or 'General'
+        precio_compra = numero(data, 'precio_compra', minimo=0)
+        precio_venta = numero(data, 'precio_venta', minimo=0)
+        stock_actual = numero(data, 'stock_actual', requerido=False, entero=True, defecto=0)
+        stock_minimo = numero(data, 'stock_minimo', requerido=False, entero=True, defecto=10)
+        stock_maximo = numero(data, 'stock_maximo', requerido=False, entero=True, defecto=100)
+        proveedor_id = numero(data, 'proveedor_id', requerido=False, entero=True, minimo=1)
+        if stock_minimo > stock_maximo:
+            raise DatoInvalido('stock_minimo no puede ser mayor que stock_maximo')
 
         conn = get_db_connection()
         cursor = conn.cursor()
 
+        if proveedor_id is not None:
+            cursor.execute("SELECT id FROM proveedores WHERE id = ?", (proveedor_id,))
+            if not cursor.fetchone():
+                conn.close()
+                return response_error('Proveedor no encontrado', 400)
+
         # Verificar si ya existe
-        cursor.execute("SELECT id FROM productos WHERE codigo = ?", (data['codigo'],))
+        cursor.execute("SELECT id FROM productos WHERE codigo = ?", (codigo,))
         if cursor.fetchone():
             conn.close()
             return response_error('Código de producto ya existe', 400)
@@ -177,15 +211,15 @@ def create_producto():
              fecha_ingreso)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (
-            data['codigo'],
-            data['nombre'],
-            data.get('categoria', 'General'),
-            data['precio_compra'],
-            data['precio_venta'],
-            data.get('stock_actual', 0),
-            data.get('stock_minimo', 10),
-            data.get('stock_maximo', 100),
-            data.get('proveedor_id'),
+            codigo,
+            nombre,
+            categoria,
+            precio_compra,
+            precio_venta,
+            stock_actual,
+            stock_minimo,
+            stock_maximo,
+            proveedor_id,
             datetime.now().strftime('%Y-%m-%d')
         ))
 
@@ -196,8 +230,7 @@ def create_producto():
         return response_success({'id': producto_id}, 'Producto creado', 201)
 
     except Exception as e:
-        app.logger.exception(e)
-        return response_error('Error interno del servidor', 500)
+        return manejar_error(e)
 
 @app.route('/api/productos/<int:id>', methods=['PUT'])
 @require_token
@@ -207,7 +240,22 @@ def update_producto(id):
     Actualiza un producto existente
     """
     try:
-        data = request.get_json()
+        data = cuerpo_json(request)
+
+        # Validar cada campo que venga, con las mismas reglas que al crear
+        validadores = {
+            'nombre': lambda: texto(data, 'nombre'),
+            'categoria': lambda: texto(data, 'categoria'),
+            'precio_compra': lambda: numero(data, 'precio_compra', minimo=0),
+            'precio_venta': lambda: numero(data, 'precio_venta', minimo=0),
+            'stock_actual': lambda: numero(data, 'stock_actual', entero=True),
+            'stock_minimo': lambda: numero(data, 'stock_minimo', entero=True),
+            'stock_maximo': lambda: numero(data, 'stock_maximo', entero=True),
+            'proveedor_id': lambda: numero(data, 'proveedor_id', entero=True, minimo=1),
+            'fecha_vencimiento': lambda: texto(data, 'fecha_vencimiento', max_len=10),
+            'dias_vida_util': lambda: numero(data, 'dias_vida_util', entero=True),
+        }
+        limpios = {campo: validar() for campo, validar in validadores.items() if campo in data}
 
         conn = get_db_connection()
         cursor = conn.cursor()
@@ -229,9 +277,9 @@ def update_producto(id):
         valores = []
 
         for campo in campos_permitidos:
-            if campo in data:
+            if campo in limpios:
                 updates.append(f"{campo} = ?")
-                valores.append(data[campo])
+                valores.append(limpios[campo])
 
         if not updates:
             conn.close()
@@ -247,8 +295,7 @@ def update_producto(id):
         return response_success({'id': id}, 'Producto actualizado')
 
     except Exception as e:
-        app.logger.exception(e)
-        return response_error('Error interno del servidor', 500)
+        return manejar_error(e)
 
 @app.route('/api/productos/<int:id>', methods=['DELETE'])
 @require_token
@@ -272,8 +319,7 @@ def delete_producto(id):
         return response_success(None, 'Producto eliminado')
 
     except Exception as e:
-        app.logger.exception(e)
-        return response_error('Error interno del servidor', 500)
+        return manejar_error(e)
 
 # ==================== ENDPOINTS - PROVEEDORES ====================
 
@@ -291,18 +337,19 @@ def get_proveedores():
         return response_success(proveedores)
 
     except Exception as e:
-        app.logger.exception(e)
-        return response_error('Error interno del servidor', 500)
+        return manejar_error(e)
 
 @app.route('/api/proveedores', methods=['POST'])
 @require_token
 def create_proveedor():
     """POST /api/proveedores - Crea un nuevo proveedor"""
     try:
-        data = request.get_json()
-
-        if 'nombre' not in data:
-            return response_error('Campo requerido: nombre', 400)
+        data = cuerpo_json(request)
+        nombre = texto(data, 'nombre')
+        contacto = texto(data, 'contacto', requerido=False)
+        telefono = texto(data, 'telefono', requerido=False, max_len=50)
+        email = texto(data, 'email', requerido=False)
+        direccion = texto(data, 'direccion', requerido=False)
 
         conn = get_db_connection()
         cursor = conn.cursor()
@@ -311,11 +358,11 @@ def create_proveedor():
             INSERT INTO proveedores (nombre, contacto, telefono, email, direccion)
             VALUES (?, ?, ?, ?, ?)
         """, (
-            data['nombre'],
-            data.get('contacto', ''),
-            data.get('telefono', ''),
-            data.get('email', ''),
-            data.get('direccion', '')
+            nombre,
+            contacto,
+            telefono,
+            email,
+            direccion
         ))
 
         conn.commit()
@@ -325,8 +372,7 @@ def create_proveedor():
         return response_success({'id': proveedor_id}, 'Proveedor creado', 201)
 
     except Exception as e:
-        app.logger.exception(e)
-        return response_error('Error interno del servidor', 500)
+        return manejar_error(e)
 
 # ==================== ENDPOINTS - MOVIMIENTOS ====================
 
@@ -371,8 +417,9 @@ def get_movimientos():
             query += " AND m.fecha <= ?"
             params.append(request.args.get('fecha_hasta'))
 
+        limit, _ = paginacion(request.args, defecto=50)
         query += " ORDER BY m.fecha DESC LIMIT ?"
-        params.append(int(request.args.get('limit', 50)))
+        params.append(limit)
 
         cursor.execute(query, params)
         movimientos = [dict(row) for row in cursor.fetchall()]
@@ -381,8 +428,7 @@ def get_movimientos():
         return response_success(movimientos)
 
     except Exception as e:
-        app.logger.exception(e)
-        return response_error('Error interno del servidor', 500)
+        return manejar_error(e)
 
 @app.route('/api/movimientos', methods=['POST'])
 @require_token
@@ -400,57 +446,57 @@ def create_movimiento():
     }
     """
     try:
-        data = request.get_json()
+        data = cuerpo_json(request)
 
-        required = ['producto_id', 'tipo', 'cantidad']
-        for field in required:
-            if field not in data:
-                return response_error(f'Campo requerido: {field}', 400)
-
-        if data['tipo'] not in ['ENTRADA', 'SALIDA']:
+        producto_id = numero(data, 'producto_id', entero=True, minimo=1)
+        tipo = texto(data, 'tipo', max_len=10).upper()
+        if tipo not in ('ENTRADA', 'SALIDA'):
             return response_error('Tipo debe ser ENTRADA o SALIDA', 400)
+        unidades = cantidad(data)
+        motivo = texto(data, 'motivo', requerido=False)
 
         conn = get_db_connection()
         cursor = conn.cursor()
 
         # Verificar que producto existe
-        cursor.execute("SELECT stock_actual FROM productos WHERE id = ?",
-                      (data['producto_id'],))
-        producto = cursor.fetchone()
-
-        if not producto:
+        cursor.execute("SELECT stock_actual FROM productos WHERE id = ?", (producto_id,))
+        if not cursor.fetchone():
             conn.close()
             return response_error('Producto no encontrado', 404)
 
-        # Insertar movimiento
+        # Actualizar stock primero. En una SALIDA, la condición del WHERE
+        # impide dejar el stock en negativo, incluso si llegan dos ventas a la vez.
+        if tipo == 'ENTRADA':
+            cursor.execute("UPDATE productos SET stock_actual = stock_actual + ? WHERE id = ?",
+                           (unidades, producto_id))
+        else:
+            cursor.execute("UPDATE productos SET stock_actual = stock_actual - ? "
+                           "WHERE id = ? AND stock_actual >= ?",
+                           (unidades, producto_id, unidades))
+            if cursor.rowcount == 0:
+                conn.rollback()
+                conn.close()
+                return response_error('Stock insuficiente para esta salida', 400)
+
         cursor.execute("""
             INSERT INTO movimientos (producto_id, tipo, cantidad, motivo, fecha)
             VALUES (?, ?, ?, ?, ?)
         """, (
-            data['producto_id'],
-            data['tipo'],
-            data['cantidad'],
-            data.get('motivo', ''),
+            producto_id,
+            tipo,
+            unidades,
+            motivo,
             datetime.now().strftime('%Y-%m-%d %H:%M:%S')
         ))
-
-        # Actualizar stock
-        if data['tipo'] == 'ENTRADA':
-            cursor.execute("UPDATE productos SET stock_actual = stock_actual + ? WHERE id = ?",
-                         (data['cantidad'], data['producto_id']))
-        else:
-            cursor.execute("UPDATE productos SET stock_actual = stock_actual - ? WHERE id = ?",
-                         (data['cantidad'], data['producto_id']))
+        movimiento_id = cursor.lastrowid
 
         conn.commit()
-        movimiento_id = cursor.lastrowid
         conn.close()
 
         return response_success({'id': movimiento_id}, 'Movimiento registrado', 201)
 
     except Exception as e:
-        app.logger.exception(e)
-        return response_error('Error interno del servidor', 500)
+        return manejar_error(e)
 
 # ==================== ENDPOINTS - ESTADÍSTICAS ====================
 
@@ -506,8 +552,7 @@ def get_estadisticas():
         })
 
     except Exception as e:
-        app.logger.exception(e)
-        return response_error('Error interno del servidor', 500)
+        return manejar_error(e)
 
 # ==================== ENDPOINTS - SALUD ====================
 
