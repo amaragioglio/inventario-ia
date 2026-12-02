@@ -20,25 +20,53 @@ Database(DATABASE)  # crea las tablas si la base es nueva
 conn = sqlite3.connect(DATABASE)
 cursor = conn.cursor()
 
-# Este script BORRA todo antes de generar datos ficticios. Si la base ya tiene
-# productos, pide confirmación para no vaciar por error un inventario real.
+# Este script BORRA todo antes de generar datos ficticios. Para no perder un
+# inventario real por error:
+#   1. Cuenta lo que hay en TODAS las tablas que va a vaciar (no solo productos).
+#   2. Si hay algo, pide escribir BORRAR (salvo con --forzar).
+#   3. Antes de borrar, guarda una copia completa de la base al lado, con fecha.
+#      Si la copia falla, no borra nada.
+TABLAS_A_VACIAR = ["movimientos", "pedidos_automaticos", "alertas", "productos", "proveedores"]
+
 print(f"Base de datos: {os.path.abspath(DATABASE)}")
-cursor.execute("SELECT COUNT(*) FROM productos")
-existentes = cursor.fetchone()[0]
-if existentes and "--forzar" not in sys.argv:
-    respuesta = input(f"La base tiene {existentes} productos y se BORRARÁN todos. "
-                      "Escribe BORRAR para continuar: ")
-    if respuesta.strip() != "BORRAR":
-        print("Cancelado. No se modificó nada.")
+existentes = {}
+for tabla in TABLAS_A_VACIAR:
+    cursor.execute(f"SELECT COUNT(*) FROM {tabla}")
+    existentes[tabla] = cursor.fetchone()[0]
+
+if sum(existentes.values()):
+    detalle = ", ".join(f"{n} en {t}" for t, n in existentes.items() if n)
+    print(f"La base ya tiene datos ({detalle}) y se BORRARÁN todos.")
+    if "--forzar" not in sys.argv:
+        try:
+            respuesta = input("Escribe BORRAR para continuar: ")
+        except EOFError:  # sin teclado (por ejemplo, lanzado desde otro programa)
+            respuesta = ""
+        if respuesta.strip() != "BORRAR":
+            print("Cancelado. No se modificó nada.")
+            conn.close()
+            sys.exit(1)
+
+    # Copia de seguridad antes de borrar. Termina en .db para que .gitignore
+    # la deje fuera de git, igual que la base original.
+    base_sin_extension = os.path.splitext(os.path.abspath(DATABASE))[0]
+    ruta_respaldo = f"{base_sin_extension}-respaldo-{datetime.now():%Y%m%d-%H%M%S}.db"
+    try:
+        destino = sqlite3.connect(ruta_respaldo)
+        with destino:
+            conn.backup(destino)
+        destino.close()
+    except sqlite3.Error as error:
+        print(f"No se pudo guardar la copia de seguridad ({error}). No se borró nada.")
+        conn.close()
         sys.exit(1)
+    print(f"💾 Copia de seguridad guardada en: {ruta_respaldo}")
+    print("   Para recuperar tus datos, cierra la app y reemplaza la base por esa copia.")
 
 print("🗑️  Limpiando datos existentes...")
 # Limpiar datos existentes para empezar de cero
-cursor.execute("DELETE FROM movimientos")
-cursor.execute("DELETE FROM pedidos_automaticos")
-cursor.execute("DELETE FROM alertas")
-cursor.execute("DELETE FROM productos")
-cursor.execute("DELETE FROM proveedores")
+for tabla in TABLAS_A_VACIAR:
+    cursor.execute(f"DELETE FROM {tabla}")
 conn.commit()
 print("✅ Base de datos limpiada")
 
